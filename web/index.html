@@ -1,0 +1,844 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CEF renderer stress</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Segoe UI", Tahoma, sans-serif;
+      background: #f5f2eb;
+      color: #17211b;
+    }
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    body { background: linear-gradient(145deg, #f8f4ea, #dbe9df 55%, #efdcd4); }
+    #hud {
+      position: fixed;
+      z-index: 10000;
+      top: 12px;
+      left: 12px;
+      display: flex;
+      gap: 14px;
+      align-items: baseline;
+      padding: 8px 10px;
+      border: 1px solid #17211b;
+      background: rgba(248, 244, 234, .92);
+      box-shadow: 3px 3px 0 #17211b;
+      font: 600 12px/1.2 Consolas, monospace;
+      white-space: nowrap;
+    }
+    #mode { color: #b23b2e; text-transform: uppercase; }
+    #stage, #gl { position: fixed; inset: 0; width: 100%; height: 100%; }
+    #stage { pointer-events: none; }
+    #gl { opacity: .78; }
+    .layer {
+      position: absolute;
+      width: var(--size);
+      height: var(--size);
+      left: var(--x);
+      top: var(--y);
+      border: 1px solid hsl(var(--hue) 65% 30% / .7);
+      background:
+        linear-gradient(90deg, hsl(var(--hue) 76% 62% / .16) 50%, transparent 50%),
+        hsl(calc(var(--hue) + 40) 70% 72% / .34);
+      background-size: 8px 8px;
+      transform: translate3d(0, 0, 0) rotate(var(--rotation));
+      animation: drift var(--speed) ease-in-out infinite alternate;
+      will-change: transform, opacity;
+    }
+    @keyframes drift {
+      0% { transform: translate3d(-12vw, 7vh, 0) rotate(var(--rotation)) scale(.7); opacity: .45; }
+      50% { border-radius: 40% 8% 32% 2%; }
+      100% { transform: translate3d(12vw, -8vh, 0) rotate(calc(var(--rotation) + 160deg)) scale(1.3); opacity: .92; }
+    }
+    #dom-field {
+      position: absolute;
+      inset: 54px 2vw 2vw;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(54px, 1fr));
+      gap: 3px;
+      opacity: .55;
+    }
+    .cell {
+      min-width: 0;
+      height: 24px;
+      padding: 3px 4px;
+      overflow: hidden;
+      border-left: 3px solid hsl(var(--hue) 70% 42%);
+      background: hsl(var(--hue) 60% 88%);
+      font: 9px/1 Consolas, monospace;
+      white-space: nowrap;
+    }
+    #canvases { position: fixed; inset: 0; pointer-events: none; opacity: .55; }
+    #canvases canvas { position: absolute; width: 50%; height: 50%; }
+    #canvases canvas:nth-child(1) { left: 0; top: 0; }
+    #canvases canvas:nth-child(2) { right: 0; top: 0; }
+    #canvases canvas:nth-child(3) { left: 0; bottom: 0; }
+    #canvases canvas:nth-child(4) { right: 0; bottom: 0; }
+    #context-frames {
+      position: fixed;
+      left: 0;
+      bottom: 0;
+      width: 2px;
+      height: 2px;
+      overflow: hidden;
+      opacity: 0;
+    }
+    #context-frames iframe { width: 1px; height: 1px; border: 0; }
+    @media (max-width: 620px) {
+      #hud { gap: 7px; font-size: 10px; }
+      #fps-label { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <span id="mode">all</span>
+    <span id="fps">0 fps</span>
+    <span id="fps-label">renderer</span>
+    <span id="pid">cycle 0</span>
+  </div>
+  <canvas id="gl"></canvas>
+  <main id="stage" aria-label="Renderer stress surface"></main>
+  <div id="dom-field"></div>
+  <div id="canvases"></div>
+  <div id="context-frames"></div>
+  <script>
+    (() => {
+      "use strict";
+
+      let seed = 0x9e3779b9;
+      const random = () => {
+        seed ^= seed << 13;
+        seed ^= seed >>> 17;
+        seed ^= seed << 5;
+        return (seed >>> 0) / 4294967296;
+      };
+      const params = new URLSearchParams(location.search);
+      const mode = params.get("mode") || "all";
+      const requestedRssMb = Number(params.get("rss_mb")) || 0;
+      const rssTargetMb = mode === "heap-reload" ? 0 :
+        (requestedRssMb > 0 ? requestedRssMb :
+          ((mode === "rss" || mode === "rss-reload" ||
+            mode === "rss-reload-renderer") ? 768 : 0));
+      const majorBursts = params.has("major") ? Number(params.get("major")) : 8;
+      const stage = document.querySelector("#stage");
+      const field = document.querySelector("#dom-field");
+      const glCanvas = document.querySelector("#gl");
+      document.querySelector("#mode").textContent = mode;
+      document.querySelector("#pid").textContent = `cycle ${seed >>> 0}`;
+      const retainedBuffers = [];
+
+      function uleb(value) {
+        const out = [];
+        do {
+          let byte = value & 0x7f;
+          value >>>= 7;
+          if (value) byte |= 0x80;
+          out.push(byte);
+        } while (value);
+        return out;
+      }
+
+      function wasmSection(id, payload) {
+        return [id, ...uleb(payload.length), ...payload];
+      }
+
+      function makeWasm(functionCount) {
+        const type = wasmSection(1, [1, 0x60, 0, 1, 0x7f]);
+        const functions = wasmSection(3, [
+          ...uleb(functionCount),
+          ...new Array(functionCount).fill(0)
+        ]);
+        const bodies = [];
+        for (let i = 0; i < functionCount; i += 1) {
+          bodies.push(4, 0, 0x41, i & 0x3f, 0x0b);
+        }
+        const code = wasmSection(10, [...uleb(functionCount), ...bodies]);
+        return new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, ...type, ...functions, ...code]);
+      }
+
+      async function startHeapPressure() {
+        const target = 1500000;
+        const retained = [];
+        let created = 0;
+        while (created < target) {
+          const block = new Array(25000);
+          for (let i = 0; i < block.length; i += 1) {
+            const id = created + i;
+            block[i] = {
+              id,
+              a: id ^ 0x55aa55aa,
+              b: (id * 2654435761) >>> 0,
+              c: [id & 255, (id >>> 8) & 255, String(id)]
+            };
+          }
+          retained.push(block);
+          created += block.length;
+          document.querySelector("#pid").textContent = `heap ${created}`;
+          if (created % 100000 === 0) console.log(`heap-pressure ${created}`);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        const hotFunctions = [];
+        for (let i = 0; i < 128; i += 1) {
+          hotFunctions.push(new Function("n", `
+            let s = ${i};
+            const values = [s, s + 1, s + 2, s + 3];
+            for (let j = 0; j < n; j += 1) {
+              const k = j & 3;
+              values[k] = (values[k] + j * ${i + 3} + (values[(k + 1) & 3] | 0)) | 0;
+              s = (s ^ values[k]) | 0;
+            }
+            return s;
+          `));
+        }
+        for (let round = 0; round < 12; round += 1) {
+          for (let i = 0; i < hotFunctions.length; i += 1) {
+            hotFunctions[i](2000 + round * 100);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        console.log("heap compiler warmup complete");
+        let temporary = new Array(100000);
+        for (let i = 0; i < temporary.length; i += 1) {
+          temporary[i] = { i, value: `${i}:${i * 17}` };
+        }
+        temporary = null;
+        for (let i = 0; i < 8; i += 1) {
+          if (typeof gc !== "function") continue;
+          try {
+            gc({ type: i & 1 ? "minor" : "major", execution: "async" });
+          } catch (_) {
+            gc();
+          }
+        }
+        console.log("async GC tasks scheduled");
+        if (mode !== "heap-reload") setTimeout(() => location.reload(), 100);
+      }
+
+      async function startPerContextMarking() {
+        const host = document.querySelector("#context-frames");
+        const realms = [];
+        const roundBuffers = [];
+        const contextCount = Number(params.get("contexts")) || 8;
+        const objectCount = Number(params.get("objects")) || 12000;
+        const tailCount = Number(params.get("tail")) || 2000;
+        const padCount = Number(params.get("pad")) || 0;
+        const fragmentRealms = params.get("fragment") !== "0";
+
+        if (typeof gc === "function") {
+          try {
+            gc({ type: "minor", execution: "sync" });
+          } catch (_) {
+            gc();
+          }
+        }
+
+        if (mode === "per-context-loop" && rssTargetMb > 0) {
+          const churnMb = Math.min(rssTargetMb, 256);
+          const chunkMb = 8;
+          for (let allocated = 0; allocated < churnMb; allocated += chunkMb) {
+            const buffer = new ArrayBuffer(chunkMb * 1024 * 1024);
+            const words = new Uint32Array(buffer);
+            words.fill((allocated / chunkMb + 1) >>> 0);
+            roundBuffers.push(words);
+          }
+          console.log(`round buffer churn allocated ${churnMb} MiB`);
+        }
+
+        function createFrame(index) {
+          return new Promise((resolve, reject) => {
+            const frame = document.createElement("iframe");
+            frame.title = `marking realm ${index}`;
+            frame.onload = () => resolve(frame);
+            frame.onerror = () => reject(new Error(`realm ${index} failed to load`));
+            frame.src = "about:blank";
+            host.appendChild(frame);
+          });
+        }
+
+        for (let index = 0; index < contextCount; index += 1) {
+          const frame = await createFrame(index);
+          const initialize = frame.contentWindow.Function("index", "count", "tailCount", "padCount", `
+            const retained = new Array(count);
+            const padding = new Array(padCount);
+            const textStrings = [];
+            const domHost = document.createElement("section");
+            document.body.appendChild(domHost);
+            let previous = null;
+            for (let i = 0; i < padCount; i += 1) {
+              padding[i] = { pad: i, owner: index };
+            }
+            for (let i = 0; i < count; i += 1) {
+              const node = {
+                id: i,
+                owner: index,
+                checksum: (i * 2654435761 + index) >>> 0,
+                links: [i & 255, (i >>> 8) & 255, String(index) + ":" + i],
+                previous
+              };
+              retained[i] = node;
+              previous = node;
+            }
+            const textNodeCount = Math.min(4096, count >>> 2);
+            for (let i = 0; i < textNodeCount; i += 1) {
+              const element = document.createElement("span");
+              element.textContent = "realm-" + index + "-external-" + i;
+              domHost.appendChild(element);
+              textStrings.push(element.textContent);
+            }
+            return {
+              retained,
+              padding,
+              textStrings,
+              fragment() {
+                for (let i = 0; i < retained.length; i += 2) {
+                  retained[i] = null;
+                }
+                const elements = Array.from(domHost.children);
+                for (let i = 0; i < elements.length; i += 2) {
+                  elements[i].remove();
+                }
+              },
+              fillTail() {
+                for (let i = 0; i < tailCount; i += 1) {
+                  const element = document.createElement("b");
+                  element.textContent =
+                    "tail-" + index + "-" + i + "-" + "x".repeat((i & 7) * 8);
+                  domHost.appendChild(element);
+                  retained.push(element.textContent);
+                }
+              },
+              pulse() {
+                for (let i = 0; i < retained.length; i += 257) {
+                  retained[i].checksum = (retained[i].checksum + index + i) >>> 0;
+                }
+                const churn = new Array(4096);
+                for (let i = 0; i < churn.length; i += 1) {
+                  churn[i] = { i, owner: index, value: String(i) };
+                }
+                for (let i = 0; i < 128; i += 1) {
+                  const element = document.createElement("i");
+                  element.textContent = "churn-" + index + "-" + i;
+                  textStrings.push(element.textContent);
+                }
+                return churn[churn.length - 1].value;
+              }
+            };
+          `);
+          realms.push({ frame, state: initialize(index, objectCount, tailCount, padCount) });
+          document.querySelector("#pid").textContent = `contexts ${index + 1}`;
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+
+        function requestRealmGc(realm) {
+          const win = realm.frame.contentWindow;
+          if (typeof win.gc === "function") {
+            try {
+              win.gc({ type: "major", execution: "async" });
+              return;
+            } catch (_) {
+              win.gc();
+            }
+          }
+        }
+
+        function requestRealmMinorGc(realm) {
+          const win = realm.frame.contentWindow;
+          if (typeof win.gc === "function") {
+            try {
+              win.gc({ type: "minor", execution: "async" });
+            } catch (_) {
+              win.gc();
+            }
+          }
+        }
+
+        for (const realm of realms) {
+          realm.state.pulse();
+          if (mode === "per-context-loop") {
+            if (fragmentRealms) realm.state.fragment();
+            realm.state.fillTail();
+          }
+        }
+        if (mode === "per-context-loop") {
+          for (const realm of realms) requestRealmMinorGc(realm);
+          if (typeof gc === "function") {
+            try {
+              gc({ type: "minor", execution: "async" });
+            } catch (_) {
+              gc();
+            }
+          }
+        }
+        if (majorBursts > 0) {
+          for (let burst = 0; burst < majorBursts; burst += 1) {
+            for (const realm of realms) requestRealmGc(realm);
+            if (typeof gc === "function") {
+              try {
+                gc({ type: "major", execution: "async" });
+              } catch (_) {
+                gc();
+              }
+            }
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }
+        }
+        console.log("per-context marking started");
+
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const keepRealms = mode !== "per-context-loop";
+        const removeCount = keepRealms ? Math.floor(contextCount / 2) : contextCount;
+        for (let i = 0; i < removeCount; i += 1) {
+          realms[i].frame.remove();
+        }
+        roundBuffers.length = 0;
+        console.log(`per-context marking detached ${removeCount} realms`);
+
+        for (let i = removeCount; i < realms.length; i += 1) {
+          requestRealmGc(realms[i]);
+          realms[i].state.pulse();
+        }
+        if (keepRealms) {
+          setInterval(() => {
+            for (let i = removeCount; i < realms.length; i += 1) {
+              realms[i].state.pulse();
+            }
+          }, 25);
+        }
+        return realms;
+      }
+
+      const started = performance.now();
+      let frames = 0;
+      let lastFpsAt = started;
+      function frame() {
+        frames += 1;
+        const now = performance.now();
+        if (now - lastFpsAt >= 1000) {
+          document.querySelector("#fps").textContent =
+            `${Math.round(frames * 1000 / (now - lastFpsAt))} fps`;
+          frames = 0;
+          lastFpsAt = now;
+        }
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+
+      function startCompositor() {
+        const fragment = document.createDocumentFragment();
+        for (let i = 0; i < 180; i += 1) {
+          const layer = document.createElement("div");
+          layer.className = "layer";
+          layer.style.setProperty("--size", `${18 + random() * 190}px`);
+          layer.style.setProperty("--x", `${random() * 100}%`);
+          layer.style.setProperty("--y", `${random() * 100}%`);
+          layer.style.setProperty("--hue", `${Math.floor(random() * 360)}`);
+          layer.style.setProperty("--rotation", `${random() * 180}deg`);
+          layer.style.setProperty("--speed", `${0.7 + random() * 2.5}s`);
+          fragment.appendChild(layer);
+        }
+        stage.appendChild(fragment);
+        setInterval(() => {
+          const layers = stage.children;
+          for (let i = 0; i < 12; i += 1) {
+            const layer = layers[Math.floor(random() * layers.length)];
+            if (!layer) continue;
+            layer.style.setProperty("--hue", `${Math.floor(random() * 360)}`);
+            layer.style.setProperty("--speed", `${0.5 + random() * 2}s`);
+          }
+        }, 16);
+      }
+
+      function startCanvas2D() {
+        const host = document.querySelector("#canvases");
+        const contexts = [];
+        for (let i = 0; i < 4; i += 1) {
+          const canvas = document.createElement("canvas");
+          canvas.width = 420;
+          canvas.height = 300;
+          host.appendChild(canvas);
+          contexts.push(canvas.getContext("2d", { alpha: true }));
+        }
+        function draw(now) {
+          for (let c = 0; c < contexts.length; c += 1) {
+            const ctx = contexts[c];
+            const w = ctx.canvas.width;
+            const h = ctx.canvas.height;
+            ctx.clearRect(0, 0, w, h);
+            ctx.globalCompositeOperation = "source-over";
+            for (let i = 0; i < 90; i += 1) {
+              ctx.fillStyle = `hsla(${(now * .12 + i * 19 + c * 90) % 360},75%,55%,.22)`;
+              ctx.beginPath();
+              ctx.arc(
+                (Math.sin(now * .001 + i) * .5 + .5) * w,
+                (Math.cos(now * .0013 + i * .7) * .5 + .5) * h,
+                6 + i % 31,
+                0,
+                Math.PI * 2
+              );
+              ctx.fill();
+            }
+            ctx.font = "700 38px Consolas";
+            ctx.fillStyle = "rgba(20,35,25,.40)";
+            ctx.fillText(`${c}:${Math.floor(now / 100) % 10000}`, 18, 52 + c * 18);
+          }
+          requestAnimationFrame(draw);
+        }
+        requestAnimationFrame(draw);
+      }
+
+      function startWebGL() {
+        const gl = glCanvas.getContext("webgl", {
+          alpha: true,
+          antialias: false,
+          depth: true,
+          powerPreference: "high-performance"
+        });
+        if (!gl) return;
+        const vertex = gl.createShader(gl.VERTEX_SHADER);
+        gl.shaderSource(vertex, `
+          attribute vec2 p;
+          varying vec2 uv;
+          void main() {
+            uv = p;
+            gl_Position = vec4(p, 0.0, 1.0);
+          }`);
+        gl.compileShader(vertex);
+        const fragment = gl.createShader(gl.FRAGMENT_SHADER);
+        gl.shaderSource(fragment, `
+          precision mediump float;
+          uniform float t;
+          varying vec2 uv;
+          void main() {
+            vec2 p = uv;
+            float a = sin((p.x * 9.0) + t) + cos((p.y * 11.0) - t * 1.3);
+            vec3 color = 0.5 + 0.5 * cos(t + p.xyx + vec3(0.0, 2.1, 4.2));
+            gl_FragColor = vec4(color, 0.20 + 0.16 * a);
+          }`);
+        gl.compileShader(fragment);
+        const program = gl.createProgram();
+        gl.attachShader(program, vertex);
+        gl.attachShader(program, fragment);
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+        gl.useProgram(program);
+        const buffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(
+          gl.ARRAY_BUFFER,
+          new Float32Array([-1, -1, 3, -1, -1, 3]),
+          gl.STATIC_DRAW
+        );
+        const position = gl.getAttribLocation(program, "p");
+        gl.enableVertexAttribArray(position);
+        gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+        const time = gl.getUniformLocation(program, "t");
+        function draw(now) {
+          const ratio = Math.min(devicePixelRatio, 2);
+          const width = Math.floor(innerWidth * ratio);
+          const height = Math.floor(innerHeight * ratio);
+          if (glCanvas.width !== width || glCanvas.height !== height) {
+            glCanvas.width = width;
+            glCanvas.height = height;
+          }
+          gl.viewport(0, 0, width, height);
+          gl.uniform1f(time, now * .001);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          requestAnimationFrame(draw);
+        }
+        requestAnimationFrame(draw);
+      }
+
+      function startDom() {
+        let generation = 0;
+        function replaceCells() {
+          const count = 80 + Math.floor(random() * 180);
+          const fragment = document.createDocumentFragment();
+          for (let i = 0; i < count; i += 1) {
+            const cell = document.createElement("div");
+            cell.className = "cell";
+            cell.style.setProperty("--hue", `${(generation * 13 + i * 7) % 360}`);
+            cell.textContent = `${generation}:${i}:${(random() * 1e6) | 0}`;
+            fragment.appendChild(cell);
+          }
+          field.replaceChildren(fragment);
+          generation += 1;
+        }
+        replaceCells();
+        setInterval(replaceCells, 35);
+      }
+
+      function startWorkers() {
+        const source = `
+          let running = true;
+          let counter = 0;
+          onmessage = (event) => {
+            if (event.data === "stop") running = false;
+          };
+          function tick() {
+            if (!running) return;
+            const values = new Uint32Array(24000 + (counter % 8000));
+            let checksum = counter;
+            for (let i = 0; i < values.length; i += 1) {
+              values[i] = (i * 1103515245 + counter) >>> 0;
+              checksum = (checksum + values[i]) >>> 0;
+            }
+            counter += 1;
+            postMessage(checksum);
+            setTimeout(tick, 0);
+          }
+          tick();`;
+        const blobUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+        for (let i = 0; i < 6; i += 1) {
+          const worker = new Worker(blobUrl);
+          worker.onmessage = () => {
+            if ((performance.now() | 0) % 7 === 0) {
+              document.body.dataset.workerTick = String(i);
+            }
+          };
+        }
+      }
+
+      async function startRssPressure() {
+        const chunkBytes = 8 * 1024 * 1024;
+        const targetBytes = rssTargetMb * 1024 * 1024;
+        let allocatedBytes = 0;
+        while (allocatedBytes < targetBytes) {
+          let buffer;
+          try {
+            buffer = new ArrayBuffer(chunkBytes);
+          } catch (error) {
+            console.error(`rss-pressure stopped at ${allocatedBytes >> 20} MiB: ${error.message}`);
+            return;
+          }
+          const words = new Uint32Array(buffer);
+          words.fill((allocatedBytes / chunkBytes + seed) >>> 0);
+          retainedBuffers.push(words);
+          allocatedBytes += chunkBytes;
+          if ((allocatedBytes & ((64 * 1024 * 1024) - 1)) === 0) {
+            console.info(`rss-pressure ${allocatedBytes >> 20} MiB`);
+          }
+          document.querySelector("#pid").textContent =
+            `rss ${allocatedBytes >> 20} / ${rssTargetMb} MiB`;
+          await new Promise((resolve) => setTimeout(resolve, 8));
+        }
+        setInterval(() => {
+          for (let i = 0; i < retainedBuffers.length; i += 1) {
+            const words = retainedBuffers[i];
+            for (let offset = 0; offset < words.length; offset += 1024) {
+              words[offset] ^= (i + 1) & 1;
+            }
+          }
+        }, 25);
+        if (mode === "rss-reload-renderer") {
+          const wasm = makeWasm(1024);
+          for (let i = 0; i < 32; i += 1) {
+            WebAssembly.compile(wasm).catch(() => {});
+          }
+          setTimeout(() => location.reload(), 500);
+        } else if (mode === "rss-reload") {
+          const source = `
+            let counter = 0;
+            function makeWasm(functionCount) {
+              const out = [0, 97, 115, 109, 1, 0, 0, 0];
+              out.push(1, 4, 1, 0x60, 0, 1, 0x7f);
+              out.push(3, functionCount + 1, functionCount);
+              for (let i = 0; i < functionCount; i += 1) out.push(0);
+              out.push(10, functionCount * 5 + 1, functionCount);
+              for (let i = 0; i < functionCount; i += 1) out.push(4, 0, 0x41, i & 0x3f, 0x0b);
+              return new Uint8Array(out);
+            }
+            const wasm = makeWasm(256);
+            function tick() {
+              const words = new Uint32Array(new ArrayBuffer(2 * 1024 * 1024));
+              words.fill(counter + 1);
+              const fn = new Function("x", "return x + " + (counter % 97));
+              let checksum = 0;
+              for (let i = 0; i < 4096; i += 1) {
+                checksum ^= fn(i) ^ words[(i * 1021 + counter) & (words.length - 1)];
+              }
+              WebAssembly.compile(wasm).catch(() => {});
+              counter += 1;
+              postMessage(checksum);
+              setTimeout(tick, 0);
+            }
+            tick();`;
+          const workerUrl = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+          for (let i = 0; i < 8; i += 1) {
+            const worker = new Worker(workerUrl);
+            worker.onmessage = () => {};
+          }
+          setTimeout(() => location.reload(), 1000);
+        } else if (mode === "heap-reload") {
+          startHeapPressure();
+        }
+      }
+
+      function mutateStyles() {
+        const root = document.documentElement;
+        const t = performance.now() * .0002;
+        root.style.setProperty("--stage-shift", `${Math.sin(t) * 2}px`);
+        stage.style.transform = `translate3d(var(--stage-shift), 0, 0)`;
+        requestAnimationFrame(mutateStyles);
+      }
+
+      function startProcessFanout() {
+        const host = document.querySelector("#context-frames");
+        const frameCount = Math.max(2, Number(params.get("contexts")) || 3);
+        const requestedReloadMs = Number(params.get("reload_ms"));
+        const reloadMs = Math.max(5000, Math.min(600000, requestedReloadMs || 30000));
+        const slots = new Array(frameCount).fill(null);
+        let generation = 0;
+
+        function childSource(index, currentGeneration, lifetimeMs) {
+          return `<!doctype html><meta charset="utf-8"><body><script>
+            const index = ${index};
+            const generation = ${currentGeneration};
+            const kept = [];
+            const buffers = [];
+            let round = 0;
+            let requestRound = 0;
+            function step() {
+              round += 1;
+              const objects = new Array(3000);
+              for (let i = 0; i < objects.length; i += 1) {
+                objects[i] = {
+                  index,
+                  generation,
+                  round,
+                  i,
+                  links: [i & 255, (i >>> 8) & 255,
+                          "blob-" + generation + "-" + round + "-" + i]
+                };
+              }
+              kept.push(objects);
+              if (kept.length > 8) kept.shift();
+              const buffer = new ArrayBuffer(4 * 1024 * 1024);
+              new Uint32Array(buffer).fill(round);
+              buffers.push(buffer);
+              if (buffers.length > 8) buffers.shift();
+              if (typeof gc === "function") {
+                try { gc({ type: round & 1 ? "minor" : "major", execution: "async" }); }
+                catch (_) { gc(); }
+              }
+              setTimeout(step, 20 + (index * 3));
+            }
+            function requestStep() {
+              requestRound += 1;
+              const image = new Image();
+              const done = () => setTimeout(requestStep, 75 + (index * 5));
+              image.onload = done;
+              image.onerror = done;
+              image.src = "http://127.0.0.1:9/cef-" + generation + "-" +
+                          requestRound + ".png?r=" + Math.random();
+            }
+            function storageStep() {
+              try {
+                const key = "cef-fanout-" + generation + "-" + index;
+                localStorage.setItem(key, String(round));
+                localStorage.getItem(key);
+                localStorage.removeItem(key);
+              } catch (_) {}
+              setTimeout(storageStep, 60 + (index * 4));
+            }
+            step();
+            requestStep();
+            storageStep();
+            setTimeout(() => parent.postMessage({
+              type: "cef-fanout-expired", index, generation
+            }, "*"), ${lifetimeMs});
+          <\/script></body>`;
+        }
+
+        function launchSlot(index) {
+          const currentGeneration = ++generation;
+          const lifetimeMs = reloadMs + ((index % 5) * 350);
+          const frame = document.createElement("iframe");
+          const source = childSource(index, currentGeneration, lifetimeMs);
+          frame.sandbox = "allow-scripts";
+          frame.src = URL.createObjectURL(new Blob([source], { type: "text/html" }));
+          slots[index] = { frame, generation: currentGeneration };
+          host.appendChild(frame);
+          console.log(`process fanout slot=${index} generation=${currentGeneration}`);
+        }
+
+        addEventListener("message", (event) => {
+          const data = event.data;
+          if (!data || data.type !== "cef-fanout-expired") return;
+          const slot = slots[data.index];
+          if (!slot || slot.generation !== data.generation ||
+              slot.frame.contentWindow !== event.source) return;
+          slot.frame.remove();
+          slots[data.index] = null;
+          setTimeout(() => launchSlot(data.index), 100 + data.index * 40);
+        });
+
+        let parentRequestRound = 0;
+        function parentRequestStep() {
+          parentRequestRound += 1;
+          const image = new Image();
+          const done = () => setTimeout(parentRequestStep, 90);
+          image.onload = done;
+          image.onerror = done;
+          image.src = "http://127.0.0.1:9/cef-parent-" +
+                      parentRequestRound + ".png?r=" + Math.random();
+        }
+
+        for (let index = 0; index < frameCount; index += 1) {
+          launchSlot(index);
+        }
+        parentRequestStep();
+        console.log(`process fanout started ${frameCount} reload_ms=${reloadMs}`);
+      }
+
+      if (mode === "reload") {
+        setTimeout(() => location.reload(), 350 + Math.floor(random() * 1300));
+      } else if (mode === "per-context-reload") {
+        (async () => {
+          if (rssTargetMb > 0) await startRssPressure();
+          await startPerContextMarking();
+        })().catch((error) => {
+          console.error(`per-context marking failed: ${error.message}`);
+        });
+      } else if (mode === "per-context-loop") {
+        (async () => {
+          if (rssTargetMb > 0) await startRssPressure();
+          while (true) {
+            await startPerContextMarking();
+            if (majorBursts > 0 && typeof gc === "function") gc();
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+        })().catch((error) => {
+          console.error(`per-context loop failed: ${error.message}`);
+        });
+      } else if (mode === "process-fanout") {
+        if (rssTargetMb > 0) startRssPressure();
+        startProcessFanout();
+        mutateStyles();
+      } else if (mode !== "basic") {
+        if (mode === "all" || mode === "compositor") startCompositor();
+        if (mode === "all" || mode === "canvas") startCanvas2D();
+        if (mode === "all" || mode === "webgl") startWebGL();
+        if (mode === "all" || mode === "dom") startDom();
+        if (mode === "all" || mode === "workers") startWorkers();
+        if (mode === "rss" || mode === "rss-reload" ||
+            mode === "rss-reload-renderer") {
+          startDom();
+          startWorkers();
+        }
+        if (mode === "heap-reload") startDom();
+        if (mode === "heap-reload") startHeapPressure();
+        if (rssTargetMb > 0) startRssPressure();
+        mutateStyles();
+      }
+
+      addEventListener("error", (event) => {
+        document.querySelector("#fps").textContent = `ERR ${event.message}`;
+      });
+    })();
+  </script>
+</body>
+</html>
